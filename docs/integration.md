@@ -237,6 +237,84 @@ loop for everyone else.
 
 ---
 
+## Public paths
+
+By default, with `demo_mode` on, every HTTP path needs a credential. A host that
+has to serve a few routes to people *without* an invite — a request-to-join
+form and its status endpoint, a health check — lists them in `public_paths`:
+
+```python
+app.add_middleware(
+    InviteAuthMiddleware,
+    config=settings,
+    public_paths=["/join", "/join/"],
+)
+```
+
+### Matching rules
+
+| Entry | Matches | Does not match |
+|---|---|---|
+| `"/join"` | `/join` | `/join/`, `/join/status`, `/joinx`, `/Join` |
+| `"/join/"` | `/join/`, `/join/status`, `/join/abc123` | `/join`, `/joinx`, `/Join/status` |
+
+- **Exact vs subtree.** No trailing slash is an exact match; a trailing slash
+  matches that path and its whole subtree. They are independent, so list both
+  forms when you want the bare path and the paths below it. A subtree entry
+  lets you add routes under it later (`GET /join/{id}`) without a new release.
+- **Case-sensitive**, like Starlette's router.
+- **What is matched.** `scope["path"]` (already percent-decoded by the server)
+  less any `root_path` prefix — the same path Starlette's router dispatches on.
+  Behind `uvicorn --root-path /rb`, a request for `/rb/join` matches the entry
+  `"/join"`, just as it is routed to your `/join` route. Write entries the way
+  you write your routes. A server that leaves `root_path` out of `path` is
+  matched as-is.
+- **Non-canonical paths are never public.** ASGI servers don't resolve `..` or
+  collapse `//`, and `%2e%2e` / `%2f` arrive decoded. Rather than normalise —
+  and risk a proxy, a static-file mount or a SPA catch-all resolving the result
+  differently — a request path with an empty segment (`//join`,
+  `/join//status`), a `.` or `..` segment (`/join/../admin`,
+  `/join/%2e%2e/admin`), or a backslash is never treated as public; it falls
+  through to the normal gate. A single trailing slash (`/join/`) is fine.
+  A signed-in user on such a path is still recognised by their cookie.
+- **Frozen at construction**, like `welcome_html`: any iterable of `str`,
+  validated once and stored as a frozenset plus a tuple. Note that Starlette
+  builds the middleware stack on the first request, so that is when the
+  iterable is read.
+- **Validation.** Entries must be absolute, with no query, fragment, empty, `.`
+  or `..` segments, or backslash. `"/"` is rejected (it would make everything
+  public; turn `demo_mode` off instead), and so is a bare string
+  (`public_paths="/join"`), which would otherwise iterate as characters.
+
+### Behaviour on a public path
+
+| Request | Result |
+|---|---|
+| Valid `guest_session` cookie | Identity attached, exactly as on any other path. |
+| No cookie, or an unknown one | Served, with **no** identity: `get_current_guest()` returns `None`. |
+| `?token=` known | Cookie set + 302 to the clean URL, as everywhere. |
+| `?token=` unknown | 401 welcome page, as everywhere. A bad invite link is still a bad invite link. |
+| `demo_mode` off | Full pass-through, as everywhere. |
+
+Endpoints on a public path therefore have to handle both cases: `None` for an
+anonymous visitor, an identity for a signed-in one.
+
+### A public path is reachable by anyone
+
+That is the point of it, and it is also the risk. guest-auth does **no rate
+limiting and no input validation**. Every public route is open to the whole
+internet, so the host must:
+
+- **Rate-limit it** (per IP at minimum) — a join form is a spam and
+  email-bombing target. [`llm-cost-governor`](https://github.com/ecoop/llm-cost-governor)
+  ships an IP rate limiter.
+- **Validate and bound its input** — lengths, formats, a cap on stored rows.
+- **Leak nothing** — no data, no counts, nothing that only an invited user
+  should see. Keep the subtree narrow: `"/join/"` exposes every route under it,
+  including ones added later.
+
+---
+
 ## Constructor reference
 
 ### `InviteAuthMiddleware`
@@ -248,6 +326,7 @@ InviteAuthMiddleware(
     *,
     welcome_html: str | None = None,  # pre-rendered 401 / welcome body
     claims_resolver: ClaimsResolver | None = None,  # token -> GuestClaims
+    public_paths: Iterable[str] = (),  # served without a credential
 )
 ```
 
@@ -257,6 +336,7 @@ InviteAuthMiddleware(
 | `config` | `GuestAuthConfig` | Any object with `demo_mode: bool` and `invite_tokens: Mapping[str, str]`. Attribute-read per request. |
 | `welcome_html` | `str \| None` | Pre-rendered HTML body injected verbatim into the library's page chrome. `None` uses a minimal built-in fallback. |
 | `claims_resolver` | `ClaimsResolver \| None` | `token -> GuestClaims \| None`, sync or async. Called once per authenticated request to attach `role` / `scopes`. `None` means every identity carries no claims. See [Claims](#claims-role--scopes). |
+| `public_paths` | `Iterable[str]` | Paths served without a credential. `"/join"` is an exact match, `"/join/"` a subtree. A valid cookie still attaches the identity; otherwise the request is served with none. Frozen at construction; default `()` gates every path. See [Public paths](#public-paths). |
 
 ### `PathScopedContextVarMiddleware`
 
