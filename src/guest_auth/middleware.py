@@ -65,6 +65,16 @@ Claims resolution:
     *unprivileged*; a policy layer that reads ``None`` as a permissive
     default would fail open exactly when its claim store is down.
 
+Public paths:
+    An optional ``public_paths`` lets a host carve a few routes out of
+    the gate (a request-to-join form, a health check). On a public path
+    a valid cookie still attaches the identity, ``?token=`` still does
+    the exchange (or 401s), and a request with no valid credential
+    passes through with no identity instead of getting the 401 page.
+    Matching rules and the canonical-path requirement are documented
+    on ``_PublicPaths``. A public path is reachable by anyone: the host
+    must rate-limit and validate it.
+
 Out of scope: token expiry/rotation, signed cookies,
 multi-token-per-recipient, an admin UI. The cookie ``max_age`` below is a
 convenience lifetime, not token expiry — revoking access still means
@@ -73,7 +83,7 @@ editing the allowlist and redeploying.
 
 import inspect
 import logging
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from typing import Protocol
 
 from starlette.concurrency import run_in_threadpool
@@ -179,6 +189,109 @@ def _clean_location(request: Request) -> str:
     return location
 
 
+def _route_path(scope: Scope) -> str:
+    """The path the router dispatches on: ``scope["path"]`` less ``root_path``.
+
+    Mirrors Starlette's own (private) ``get_route_path`` so the gate
+    decides on exactly the path the downstream router will route. If the
+    two ever disagreed, a request could be judged public under one path
+    and served by the route for another.
+    """
+    path: str = scope["path"]
+    root_path: str = scope.get("root_path", "")
+    if not root_path or not path.startswith(root_path):
+        return path
+    if path == root_path:
+        return ""
+    if path[len(root_path)] == "/":
+        return path[len(root_path) :]
+    return path
+
+
+def _is_canonical(path: str) -> bool:
+    """True if ``path`` is absolute and has no dot, empty or backslash segments.
+
+    ``scope["path"]`` arrives percent-decoded but otherwise as the client
+    sent it: ASGI servers do not resolve ``..`` or collapse ``//``. We
+    never normalise such a path into a public one — something downstream
+    (a proxy, a static-file mount, a SPA catch-all) might resolve it
+    differently and serve a gated resource. A non-canonical path is
+    simply never public, so it falls through to the gate.
+
+    A single trailing slash is allowed (``/join/``); an empty segment
+    anywhere else (``//join``, ``/join//x``) is not.
+    """
+    if not path.startswith("/") or "\\" in path:
+        return False
+    segments = path[1:].split("/")
+    if segments[-1] == "":
+        segments.pop()  # one trailing slash is fine: "/join/" → ["join"]
+    return all(seg not in ("", ".", "..") for seg in segments)
+
+
+class _PublicPaths:
+    """Frozen matcher for the ``public_paths`` constructor option.
+
+    Matching rules, on the route path (``scope["path"]`` less any
+    ``root_path`` prefix, i.e. what the router dispatches on):
+
+      - An entry without a trailing slash matches that exact path only:
+        ``"/join"`` matches ``/join`` and not ``/join/``, ``/joinx`` or
+        ``/join/status``.
+      - An entry ending in ``/`` matches that path and everything below
+        it: ``"/join/"`` matches ``/join/``, ``/join/status`` and
+        ``/join/abc123``, but not ``/join`` itself.
+      - Matching is case-sensitive, like Starlette's router.
+      - A non-canonical request path (``//join``, ``/join/../admin``,
+        ``/join/./x``, any backslash) never matches. See
+        ``_is_canonical``.
+
+    Entries are validated once at construction and stored as a frozenset
+    (exact) and a tuple (subtrees), so a request costs one set lookup
+    plus a prefix scan over the subtree entries.
+    """
+
+    __slots__ = ("_exact", "_prefixes")
+
+    def __init__(self, entries: Iterable[str]) -> None:
+        if isinstance(entries, str):
+            # A bare string is an Iterable[str] of characters — almost
+            # certainly a forgotten list. Fail loudly rather than make
+            # "/" (a subtree of everything) public.
+            raise TypeError("public_paths must be an iterable of paths, not a single string")
+        exact: set[str] = set()
+        prefixes: list[str] = []
+        for entry in entries:
+            if not isinstance(entry, str):
+                raise TypeError(f"public_paths entries must be str, got {type(entry).__name__}")
+            if entry == "/":
+                raise ValueError(
+                    'public_paths entry "/" would make every path public; '
+                    "turn demo_mode off instead"
+                )
+            if not _is_canonical(entry) or "?" in entry or "#" in entry:
+                raise ValueError(
+                    f"public_paths entry {entry!r} must be an absolute path with no "
+                    "query, fragment, empty, '.' or '..' segments"
+                )
+            if entry.endswith("/"):
+                if entry not in prefixes:
+                    prefixes.append(entry)
+            else:
+                exact.add(entry)
+        self._exact = frozenset(exact)
+        self._prefixes = tuple(prefixes)
+
+    def __bool__(self) -> bool:
+        return bool(self._exact or self._prefixes)
+
+    def matches(self, scope: Scope) -> bool:
+        path = _route_path(scope)
+        if not _is_canonical(path):
+            return False
+        return path in self._exact or path.startswith(self._prefixes)
+
+
 class InviteAuthMiddleware:
     """Pure-ASGI gate: validate invite token, exchange for cookie, attach identity.
 
@@ -191,7 +304,13 @@ class InviteAuthMiddleware:
       - Valid ``guest_session`` cookie → resolve claims (if a
         ``claims_resolver`` was supplied), set the identity ContextVar
         and serve the request normally.
-      - No / invalid cookie → 401 friendly page.
+      - No / invalid cookie → 401 friendly page, unless the path is in
+        ``public_paths``, in which case the request passes through with
+        no identity (``get_current_guest()`` returns ``None``).
+
+    ``public_paths`` changes only that last case. A valid cookie on a
+    public path still attaches the identity, and ``?token=`` on a public
+    path still exchanges (known) or 401s (unknown).
 
     Args:
         app: The wrapped ASGI application.
@@ -208,6 +327,14 @@ class InviteAuthMiddleware:
             identity carries ``role=None, scopes=None`` — which is
             exactly the pre-claims behaviour. If it raises, the failure
             is logged and the request proceeds without claims.
+        public_paths: Paths reachable without a credential. An entry with
+            no trailing slash is an exact match (``"/join"``); one ending
+            in ``/`` matches that subtree (``"/join/"`` covers
+            ``/join/status``). Matched against the route path (less
+            ``root_path``); non-canonical request paths never match.
+            Frozen at construction. Default ``()`` gates every path.
+            Anyone can reach these paths — the host must rate-limit and
+            validate them.
     """
 
     def __init__(
@@ -217,6 +344,7 @@ class InviteAuthMiddleware:
         *,
         welcome_html: str | None = None,
         claims_resolver: ClaimsResolver | None = None,
+        public_paths: Iterable[str] = (),
     ) -> None:
         self.app = app
         self._config = config
@@ -233,6 +361,9 @@ class InviteAuthMiddleware:
         # nor the host-supplied body changes per-request, so there is
         # no reason to re-format the template on every 401.
         self._page = _PAGE.format(body=body)
+        # Frozen like the welcome page: validated and parsed once, so a
+        # request never re-reads the host's iterable.
+        self._public_paths = _PublicPaths(public_paths)
 
     def _unauthorized_response(self) -> HTMLResponse:
         """Build the friendly 401 / welcome page for un-invited visitors.
@@ -312,5 +443,9 @@ class InviteAuthMiddleware:
                 _invite_identity.reset(reset)
             return
 
-        # 3. No valid credential → friendly 401.
+        # 3. No valid credential. A public path is served anyway, with no
+        #    identity attached; everything else gets the friendly 401.
+        if self._public_paths and self._public_paths.matches(scope):
+            await self.app(scope, receive, send)
+            return
         await self._unauthorized_response()(scope, receive, send)

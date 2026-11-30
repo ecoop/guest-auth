@@ -82,6 +82,7 @@ Now:
 - `GET /` with the cookie → returns `{"welcome": "Jane Tester"}`.
 - `GET /` without a cookie → 401 with the welcome page.
 - Flip `settings.demo_mode = False` → gate becomes a complete pass-through with no restart.
+- Pass `public_paths=["/join", "/join/"]` → those paths are served to visitors with no invite ([see below](#public-paths)).
 
 ---
 
@@ -129,6 +130,35 @@ resolver's job.
 Two contracts to know: resolution failure is **soft** (log + empty claims, never
 a 401), and consequently `role=None` means **unresolved, not unprivileged** — map
 it to your own floor explicitly. Full detail in the [integration doc](docs/integration.md#claims-role--scopes).
+
+### Public paths
+
+Some routes have to be reachable by someone who has no invite yet — a
+request-to-join form, say. List them in `public_paths`:
+
+```python
+app.add_middleware(
+    InviteAuthMiddleware, config=settings, public_paths=["/join", "/join/"]
+)
+```
+
+- `"/join"` (no trailing slash) matches exactly `/join`.
+- `"/join/"` (trailing slash) matches `/join/` and everything below it:
+  `/join/status`, `/join/abc123`. It does not match `/join`, so list both
+  when you want both.
+- Siblings such as `/joinx` stay gated, and so does any non-canonical path
+  (`//join`, `/join/../admin`, `/join/./x`, a backslash) — the gate never
+  normalises a path into a public one.
+
+On a public path a valid cookie still attaches the identity, `?token=` still
+exchanges or 401s exactly as elsewhere, and a visitor with no valid cookie is
+served with `get_current_guest()` returning `None` instead of the 401 page.
+The list is frozen at construction and defaults to empty, which gates every path.
+
+> **A public path is reachable by anyone on the internet.** guest-auth does no
+> rate limiting and no input validation; the host must do both on every public
+> route. Full rules (including `root_path`) are in the
+> [integration doc](docs/integration.md#public-paths).
 
 ### `PathScopedContextVarMiddleware` (bonus)
 
@@ -186,7 +216,7 @@ CI runs on Python 3.11 through 3.14 via [GitHub Actions](.github/workflows/ci.ym
 
 ## Versioning
 
-Currently `v0.2.1`. Semver from `v1.0.0` onward; anything before is "shipped but pre-stable API — expect breaking changes."
+Currently `v0.3.0`. Semver from `v1.0.0` onward; anything before is "shipped but pre-stable API — expect breaking changes."
 
 ## Contributing
 
@@ -198,4 +228,4 @@ MIT. See [LICENSE](LICENSE).
 
 ---
 
-_Last updated: 2026-09-08_
+_Last updated: 2026-11-27_
